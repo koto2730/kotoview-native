@@ -35,9 +35,14 @@ fn load_icon() -> egui::IconData {
 /// that some GPUs/drivers (e.g. ARM devices) don't offer, making device
 /// creation fail. Keep the default request but clamp every limit to what the
 /// adapter supports, so adapters that allow the full values still get them.
-fn limit_device_to_adapter(options: &mut eframe::NativeOptions) {
+///
+/// A viewer needs little GPU power, so the integrated GPU is preferred over a
+/// discrete one (egui's default). `WGPU_POWER_PREF` still overrides it.
+fn configure_wgpu(options: &mut eframe::NativeOptions) {
+    use eframe::wgpu::PowerPreference;
     use std::sync::Arc;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.power_preference = PowerPreference::from_env().unwrap_or(PowerPreference::LowPower);
         let base = Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base(adapter);
@@ -55,7 +60,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(load_icon()),
         ..Default::default()
     };
-    limit_device_to_adapter(&mut native_options);
+    configure_wgpu(&mut native_options);
     eframe::run_native(
         "KotoView",
         native_options,
