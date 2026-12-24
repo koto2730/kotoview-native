@@ -3,6 +3,7 @@ use crate::cli::InitialTarget;
 use crate::media::{self, MediaEntry, MediaKind};
 use crate::thumbnails::{ThumbSource, ThumbnailLoader};
 use crate::video;
+use crate::video_player::{self, InlineVideoPlayer, VideoSource};
 use crate::workspace::{self, LocalWorkspace};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use std::path::{Path, PathBuf};
@@ -97,14 +98,25 @@ impl Workspace {
     fn video_open_path(&self, sub_path: &str) -> Result<PathBuf, String> {
         match self {
             Workspace::Local(w) => Ok(w.root_path().join(sub_path)),
-            Workspace::Archive(_) => {
-                let bytes = self.read_bytes(sub_path)?;
-                let dir = video_temp_dir();
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let file_name = sub_path.rsplit('/').next().unwrap_or(sub_path);
-                let path = dir.join(file_name);
-                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-                Ok(path)
+            Workspace::Archive(w) => {
+                archive::extract_video_temp(&w.archive_path(), sub_path, &video_temp_dir())
+            }
+        }
+    }
+
+    /// Video source for inline playback: local files open directly, while ZIP
+    /// entries defer extraction onto the player's background thread so large
+    /// archived videos don't stall the UI.
+    fn video_source(&self, sub_path: &str) -> VideoSource {
+        match self {
+            Workspace::Local(w) => VideoSource::LocalPath(w.root_path().join(sub_path)),
+            Workspace::Archive(w) => {
+                let archive_path = w.archive_path();
+                let sub = sub_path.to_string();
+                let temp_dir = video_temp_dir();
+                VideoSource::Deferred(Box::new(move || {
+                    archive::extract_video_temp(&archive_path, &sub, &temp_dir)
+                }))
             }
         }
     }
@@ -219,6 +231,8 @@ pub struct KotoViewApp {
     thumbnails: ThumbnailLoader,
     viewer: Option<ViewerData>,
     viewer_loader: ViewerImageLoader,
+    video_player: Option<InlineVideoPlayer>,
+    seeking_pos: Option<f64>,
     pending_initial: Option<InitialTarget>,
     exit_confirmed: bool,
 }
@@ -237,9 +251,16 @@ impl KotoViewApp {
             thumbnails: ThumbnailLoader::new(),
             viewer: None,
             viewer_loader: ViewerImageLoader::default(),
+            video_player: None,
+            seeking_pos: None,
             pending_initial: initial_target,
             exit_confirmed: false,
         }
+    }
+
+    fn stop_video_player(&mut self) {
+        self.video_player = None;
+        self.seeking_pos = None;
     }
 
     fn media_entries(&self) -> Vec<MediaEntry> {
@@ -260,6 +281,7 @@ impl KotoViewApp {
             Ok(list) => {
                 self.thumbnails.clear();
                 self.viewer_loader.clear();
+                self.stop_video_player();
                 self.workspace = Some(Workspace::Local(ws));
                 self.sub_path = String::new();
                 self.entries = list;
@@ -284,6 +306,7 @@ impl KotoViewApp {
                     media::thumbnail_cache_has_entries(&archive::workspace_cache_key(&ws.archive_path()));
                 self.thumbnails.clear();
                 self.viewer_loader.clear();
+                self.stop_video_player();
                 self.workspace = Some(Workspace::Archive(ws));
                 self.sub_path = String::new();
                 self.entries = list;
@@ -532,16 +555,52 @@ impl KotoViewApp {
     }
 
     fn show_viewer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(workspace) = &self.workspace else {
+        if self.workspace.is_none() {
             self.viewer = None;
+            self.stop_video_player();
             return;
-        };
+        }
         let media = self.media_entries();
-        let Some(viewer) = &self.viewer else { return };
-        let Some(entry) = media.get(viewer.index).cloned() else {
-            self.viewer = None;
+        let Some((viewer_index, viewer_rotation, viewer_flipped)) = self
+            .viewer
+            .as_ref()
+            .map(|v| (v.index, v.rotation, v.flipped))
+        else {
+            self.stop_video_player();
             return;
         };
+        let Some(entry) = media.get(viewer_index).cloned() else {
+            self.viewer = None;
+            self.stop_video_player();
+            return;
+        };
+
+        let (mode_key, thumb_source) = {
+            let ws = self.workspace.as_ref().unwrap();
+            (ws.mode_key(), ws.thumb_source())
+        };
+        let video_key = format!("{mode_key}::{}", entry.path);
+        let browser_supported = video::is_browser_supported(Path::new(&entry.name));
+
+        // Manage inline video player lifecycle: start when entering a video,
+        // stop when navigating to an image or a different video.
+        if entry.kind == MediaKind::Video {
+            let needs_open = self
+                .video_player
+                .as_ref()
+                .map(|p| p.key() != video_key)
+                .unwrap_or(true);
+            if needs_open {
+                let source = self.workspace.as_ref().unwrap().video_source(&entry.path);
+                self.seeking_pos = None;
+                self.video_player = Some(InlineVideoPlayer::open(ctx, video_key.clone(), source));
+            }
+            if let Some(player) = self.video_player.as_mut() {
+                player.update();
+            }
+        } else if self.video_player.is_some() {
+            self.stop_video_player();
+        }
 
         let mut close = false;
         let mut deleted: Option<String> = None;
@@ -550,17 +609,30 @@ impl KotoViewApp {
         let mut toggle_flip = false;
         let mut export_requested = false;
         let mut delete_requested = false;
-        let mut play_requested = false;
+        let mut open_external_requested = false;
+        let mut open_browser_requested = false;
+        let mut retry_inline_requested = false;
+        let mut toggle_play_pause = false;
+        let mut toggle_mute = false;
+        let mut seek_delta: Option<f64> = None;
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Q) {
                 close = true;
             }
             if i.key_pressed(egui::Key::ArrowRight) {
-                next_index = Some((viewer.index + 1) % media.len().max(1));
+                if entry.kind == MediaKind::Video && i.modifiers.shift {
+                    seek_delta = Some(5.0);
+                } else {
+                    next_index = Some((viewer_index + 1) % media.len().max(1));
+                }
             }
             if i.key_pressed(egui::Key::ArrowLeft) {
-                next_index = Some((viewer.index + media.len() - 1) % media.len().max(1));
+                if entry.kind == MediaKind::Video && i.modifiers.shift {
+                    seek_delta = Some(-5.0);
+                } else {
+                    next_index = Some((viewer_index + media.len() - 1) % media.len().max(1));
+                }
             }
             if i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Delete) {
                 delete_requested = true;
@@ -570,7 +642,10 @@ impl KotoViewApp {
             }
             if entry.kind == MediaKind::Video {
                 if i.key_pressed(egui::Key::Space) {
-                    play_requested = true;
+                    toggle_play_pause = true;
+                }
+                if i.key_pressed(egui::Key::M) {
+                    toggle_mute = true;
                 }
             } else if entry.kind == MediaKind::Image {
                 if i.key_pressed(egui::Key::CloseBracket) {
@@ -585,11 +660,24 @@ impl KotoViewApp {
             }
         });
 
+        if let Some(player) = self.video_player.as_mut() {
+            if toggle_play_pause {
+                player.toggle_play_pause();
+            }
+            if toggle_mute {
+                player.toggle_mute();
+            }
+            if let Some(delta) = seek_delta {
+                self.seeking_pos = None;
+                player.seek_relative(delta);
+            }
+        }
+
         let screen = ui.max_rect();
         ui.painter().rect_filled(screen, 0.0, egui::Color32::BLACK);
         ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("← 戻る (Esc)").clicked() {
                         close = true;
                     }
@@ -604,6 +692,23 @@ impl KotoViewApp {
                         if ui.button("⇋ 反転 (f)").clicked() {
                             toggle_flip = true;
                         }
+                    } else if entry.kind == MediaKind::Video {
+                        if let Some(info) = self.video_player.as_ref().and_then(|p| p.info()) {
+                            ui.weak(format!("{}x{} ({:.0}fps)", info.width, info.height, info.fps));
+                        }
+                        if ui.button("外部アプリで開く").clicked() {
+                            open_external_requested = true;
+                        }
+                        let browser_btn =
+                            ui.add_enabled(browser_supported, egui::Button::new("ブラウザで開く"));
+                        if browser_btn.clicked() {
+                            open_browser_requested = true;
+                        }
+                        if !browser_supported {
+                            browser_btn.on_disabled_hover_text(
+                                "この形式はブラウザ再生に未対応のため、インライン再生または外部アプリをご利用ください",
+                            );
+                        }
                     }
                     if ui.button("💾 エクスポート (Enter)").clicked() {
                         export_requested = true;
@@ -616,41 +721,176 @@ impl KotoViewApp {
                 let avail = ui.available_size();
                 match entry.kind {
                     MediaKind::Video => {
-                        let mode_key = workspace.mode_key();
-                        let thumb_source = workspace.thumb_source();
-                        let key = format!("{mode_key}::{}", entry.path);
-                        self.thumbnails.request(ctx, key.clone(), thumb_source, entry.path.clone());
+                        self.thumbnails
+                            .request(ctx, video_key.clone(), thumb_source, entry.path.clone());
 
-                        ui.centered_and_justified(|ui| {
-                            ui.vertical_centered(|ui| {
-                                if let Some(tex) = self.thumbnails.get(&key) {
-                                    let image = egui::Image::from_texture(&tex)
-                                        .max_size(avail * egui::vec2(0.8, 0.7))
-                                        .shrink_to_fit();
-                                    ui.add(image);
-                                } else {
-                                    ui.label(egui::RichText::new("🎬").size(64.0));
-                                }
-                                ui.add_space(8.0);
-                                if ui.button(egui::RichText::new("▶ 再生する (Space)").size(18.0)).clicked() {
-                                    play_requested = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("OS既定のアプリで開く").clicked() {
-                                        play_requested = true;
+                        let player_error = self
+                            .video_player
+                            .as_ref()
+                            .and_then(|p| p.error().map(str::to_string));
+
+                        if let Some(err_msg) = player_error {
+                            ui.centered_and_justified(|ui| {
+                                ui.vertical_centered(|ui| {
+                                    if let Some(tex) = self.thumbnails.get(&video_key) {
+                                        let image = egui::Image::from_texture(&tex)
+                                            .max_size(avail * egui::vec2(0.8, 0.6))
+                                            .shrink_to_fit();
+                                        ui.add(image);
+                                    } else {
+                                        ui.label(egui::RichText::new("🎬").size(64.0));
                                     }
-                                    if ui.button("ブラウザで開く").clicked() {
-                                        if let Err(e) = workspace
-                                            .video_open_path(&entry.path)
-                                            .and_then(|p| video::open_in_browser(&p))
-                                        {
-                                            self.error = Some(e);
+                                    ui.add_space(8.0);
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 130, 100),
+                                        format!("インライン再生できませんでした: {err_msg}"),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("再試行").clicked() {
+                                            retry_inline_requested = true;
                                         }
+                                        if ui.button("OS既定のアプリで開く").clicked() {
+                                            open_external_requested = true;
+                                        }
+                                        if browser_supported && ui.button("ブラウザで開く").clicked() {
+                                            open_browser_requested = true;
+                                        }
+                                    });
+                                });
+                            });
+                        } else if let Some(player) = self.video_player.as_mut() {
+                            const CONTROLS_HEIGHT: f32 = 44.0;
+                            let video_height = (avail.y - CONTROLS_HEIGHT).max(60.0);
+                            let video_size = egui::vec2(avail.x, video_height);
+
+                            ui.allocate_ui(video_size, |ui| {
+                                ui.centered_and_justified(|ui| {
+                                    if let Some(tex) = player.texture() {
+                                        let img = egui::Image::from_texture(tex)
+                                            .max_size(video_size)
+                                            .shrink_to_fit()
+                                            .sense(egui::Sense::click());
+                                        if ui.add(img).clicked() {
+                                            player.toggle_play_pause();
+                                        }
+                                    } else if let Some(tex) = self.thumbnails.get(&video_key) {
+                                        ui.vertical_centered(|ui| {
+                                            let img = egui::Image::from_texture(&tex)
+                                                .max_size(egui::vec2(
+                                                    video_size.x,
+                                                    (video_size.y - 28.0).max(40.0),
+                                                ))
+                                                .shrink_to_fit();
+                                            ui.add(img);
+                                            ui.label("読み込み中…");
+                                        });
+                                    } else {
+                                        ui.label("読み込み中…");
                                     }
                                 });
                             });
-                        });
+
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                let play_label = if player.is_playing() { "⏸" } else { "▶" };
+                                if ui
+                                    .button(play_label)
+                                    .on_hover_text("再生 / 一時停止 (Space)")
+                                    .clicked()
+                                {
+                                    player.toggle_play_pause();
+                                }
+                                if ui
+                                    .button("-5s")
+                                    .on_hover_text("5秒戻る (Shift+←)")
+                                    .clicked()
+                                {
+                                    self.seeking_pos = None;
+                                    player.seek_relative(-5.0);
+                                }
+                                if ui
+                                    .button("+5s")
+                                    .on_hover_text("5秒進む (Shift+→)")
+                                    .clicked()
+                                {
+                                    self.seeking_pos = None;
+                                    player.seek_relative(5.0);
+                                }
+
+                                let cur = self.seeking_pos.unwrap_or_else(|| player.current_pos());
+                                let duration = player.duration();
+                                let time_text = match duration {
+                                    Some(dur) => format!(
+                                        "{} / {}",
+                                        video_player::format_time(cur),
+                                        video_player::format_time(dur)
+                                    ),
+                                    None => video_player::format_time(cur),
+                                };
+                                ui.monospace(time_text);
+
+                                if let Some(dur) = duration {
+                                    let mut slider_val = cur.clamp(0.0, dur);
+                                    let slider_width = (ui.available_width() - 220.0).max(120.0);
+                                    ui.spacing_mut().slider_width = slider_width;
+                                    let resp = ui.add(
+                                        egui::Slider::new(&mut slider_val, 0.0..=dur)
+                                            .show_value(false),
+                                    );
+                                    if resp.dragged() {
+                                        self.seeking_pos = Some(slider_val);
+                                    } else if resp.drag_stopped() {
+                                        let target = self.seeking_pos.take().unwrap_or(slider_val);
+                                        player.seek_to(target, player.is_playing());
+                                    } else if resp.changed() {
+                                        self.seeking_pos = None;
+                                        player.seek_to(slider_val, player.is_playing());
+                                    }
+                                }
+
+                                let mut looping = player.loop_enabled();
+                                if ui
+                                    .selectable_label(looping, "🔁")
+                                    .on_hover_text("ループ再生")
+                                    .clicked()
+                                {
+                                    looping = !looping;
+                                    player.set_loop_enabled(looping);
+                                }
+
+                                if player.has_audio() {
+                                    let mute_icon =
+                                        if player.is_muted() || player.volume() <= 0.001 {
+                                            "🔇"
+                                        } else {
+                                            "🔊"
+                                        };
+                                    if ui
+                                        .button(mute_icon)
+                                        .on_hover_text("ミュート切替 (m)")
+                                        .clicked()
+                                    {
+                                        player.toggle_mute();
+                                    }
+                                    let mut vol = if player.is_muted() {
+                                        0.0
+                                    } else {
+                                        player.volume()
+                                    };
+                                    ui.spacing_mut().slider_width = 70.0;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut vol, 0.0..=1.0)
+                                                .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        player.set_volume(vol);
+                                    }
+                                }
+                            });
+                        }
                     }
                     MediaKind::Image => {
                         // Bucket the target resolution so minor window-resize
@@ -665,28 +905,27 @@ impl KotoViewApp {
                         let target_size = [bucket(avail.x), bucket(avail.y)];
                         let key = format!(
                             "viewer::{}::{}::{}x{}",
-                            workspace.mode_key(),
-                            entry.path,
-                            target_size[0],
-                            target_size[1]
+                            mode_key, entry.path, target_size[0], target_size[1]
                         );
                         if self.viewer_loader.get(&key).is_none() {
-                            let bytes = workspace.read_bytes(&entry.path);
+                            let bytes = self.workspace.as_ref().unwrap().read_bytes(&entry.path);
                             self.viewer_loader.request(ctx, key.clone(), bytes, target_size);
                         }
                         if let Some(tex) = self.viewer_loader.get(&key) {
                             let mut image = egui::Image::from_texture(&tex)
                                 .max_size(avail)
                                 .shrink_to_fit();
-                            if viewer.flipped {
+                            if viewer_flipped {
                                 image = image.uv(egui::Rect::from_min_max(
                                     egui::pos2(1.0, 0.0),
                                     egui::pos2(0.0, 1.0),
                                 ));
                             }
-                            if viewer.rotation != 0 {
-                                image = image
-                                    .rotate((viewer.rotation as f32).to_radians(), egui::Vec2::splat(0.5));
+                            if viewer_rotation != 0 {
+                                image = image.rotate(
+                                    (viewer_rotation as f32).to_radians(),
+                                    egui::Vec2::splat(0.5),
+                                );
                             }
                             ui.centered_and_justified(|ui| ui.add(image));
                         } else {
@@ -698,24 +937,52 @@ impl KotoViewApp {
             });
         });
 
-        if play_requested {
-            if let Err(e) = workspace
-                .video_open_path(&entry.path)
-                .and_then(|p| video::open_with_default_app(&p))
+        if retry_inline_requested {
+            self.stop_video_player();
+        }
+
+        if open_external_requested {
+            if let Some(player) = self.video_player.as_mut() {
+                player.set_playing(false);
+            }
+            if let Some(ws) = &self.workspace
+                && let Err(e) = ws
+                    .video_open_path(&entry.path)
+                    .and_then(|p| video::open_with_default_app(&p))
+            {
+                self.error = Some(e);
+            }
+        }
+
+        if open_browser_requested {
+            if let Some(player) = self.video_player.as_mut() {
+                player.set_playing(false);
+            }
+            if let Some(ws) = &self.workspace
+                && let Err(e) = ws
+                    .video_open_path(&entry.path)
+                    .and_then(|p| video::open_in_browser(&p))
             {
                 self.error = Some(e);
             }
         }
 
         if export_requested {
-            if let Some(dest) = rfd::FileDialog::new().set_file_name(&entry.name).save_file() {
-                if let Err(e) = workspace.export_entry(&entry.path, &dest) {
-                    self.error = Some(e);
-                }
+            if let Some(player) = self.video_player.as_mut() {
+                player.set_playing(false);
+            }
+            if let Some(dest) = rfd::FileDialog::new().set_file_name(&entry.name).save_file()
+                && let Some(ws) = &self.workspace
+                && let Err(e) = ws.export_entry(&entry.path, &dest)
+            {
+                self.error = Some(e);
             }
         }
 
         if delete_requested {
+            if let Some(player) = self.video_player.as_mut() {
+                player.set_playing(false);
+            }
             let confirmed = rfd::MessageDialog::new()
                 .set_title("削除確認")
                 .set_description(format!("\"{}\" を削除しますか?(.trashへ移動します)", entry.name))
@@ -727,7 +994,10 @@ impl KotoViewApp {
             }
         }
 
-        let Some(viewer) = self.viewer.as_mut() else { return };
+        let Some(viewer) = self.viewer.as_mut() else {
+            self.stop_video_player();
+            return;
+        };
         if let Some(delta) = toggle_rotate {
             viewer.rotation = ((viewer.rotation + delta) % 360 + 360) % 360;
         }
@@ -738,10 +1008,13 @@ impl KotoViewApp {
             viewer.index = idx;
             viewer.rotation = 0;
             viewer.flipped = false;
+            self.stop_video_player();
         }
         if close {
             self.viewer = None;
+            self.stop_video_player();
         } else if let Some(path) = deleted {
+            self.stop_video_player();
             let Some(ws) = &mut self.workspace else { return };
             if let Err(e) = ws.trash_entry(&path) {
                 self.error = Some(e);
@@ -800,14 +1073,26 @@ fn show_cell(
             }
 
             if entry.kind == MediaKind::Video {
+                let browser_supported = video::is_browser_supported(Path::new(&entry.name));
                 response.context_menu(|ui| {
+                    if ui.button("インラインで再生").clicked() {
+                        action = Some(GridAction::OpenViewerFor(entry.path.clone()));
+                        ui.close();
+                    }
                     if ui.button("OS既定のアプリで開く").clicked() {
                         action = Some(GridAction::OpenVideoDefault(entry.path.clone()));
                         ui.close();
                     }
-                    if ui.button("ブラウザで開く").clicked() {
+                    let browser_btn =
+                        ui.add_enabled(browser_supported, egui::Button::new("ブラウザで開く"));
+                    if browser_btn.clicked() {
                         action = Some(GridAction::OpenVideoBrowser(entry.path.clone()));
                         ui.close();
+                    }
+                    if !browser_supported {
+                        browser_btn.on_disabled_hover_text(
+                            "AVI/MKV等の形式はブラウザ未対応のため、インライン再生またはOS既定アプリをご利用ください",
+                        );
                     }
                 });
             }
@@ -867,6 +1152,7 @@ impl eframe::App for KotoViewApp {
     }
 
     fn on_exit(&mut self) {
+        self.stop_video_player();
         let _ = std::fs::remove_dir_all(video_temp_dir());
     }
 }

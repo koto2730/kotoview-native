@@ -5,11 +5,13 @@
 
 mod app;
 mod archive;
+mod audio;
 mod cli;
 mod fonts;
 mod media;
 mod thumbnails;
 mod video;
+mod video_player;
 mod workspace;
 
 use app::KotoViewApp;
