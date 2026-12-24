@@ -45,25 +45,82 @@ pub fn is_browser_supported(path: &Path) -> bool {
     )
 }
 
-/// Extracts a single thumbnail frame (as JPEG bytes) from a video file using ffmpeg CLI.
-/// Tries seeking to 1 second first to avoid black intros, falling back to the very first
-/// frame for videos shorter than 1 second or with broken seek indexes.
-pub fn extract_frame_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    if let Ok(bytes) = extract_frame_at(path, Some("00:00:01")) {
-        return Ok(bytes);
+/// Opens the file in VLC, which tolerates many files (broken/missing index or
+/// metadata) that the OS default player or the browser refuse to play.
+pub fn open_in_vlc(path: &Path) -> Result<(), String> {
+    let mut candidates: Vec<std::path::PathBuf> = vec!["vlc".into()];
+    #[cfg(windows)]
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(var) {
+            candidates.push(Path::new(&base).join("VideoLAN").join("VLC").join("vlc.exe"));
+        }
     }
-    extract_frame_at(path, None)
+    #[cfg(target_os = "macos")]
+    candidates.push("/Applications/VLC.app/Contents/MacOS/VLC".into());
+
+    for exe in &candidates {
+        if std::process::Command::new(exe).arg(path).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    Err("VLC が見つかりません。VLC をインストールするか PATH に追加してください".to_string())
 }
 
-fn extract_frame_at(path: &Path, seek: Option<&str>) -> Result<Vec<u8>, String> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error"]);
-    if let Some(ss) = seek {
-        cmd.args(["-ss", ss]);
+/// Extracts a single thumbnail frame (as JPEG bytes) from a video file using ffmpeg CLI.
+///
+/// Videos with broken/missing metadata (e.g. truncated mp4 without a usable
+/// index) often make the fast path (`-ss` before `-i`) fail, so try several
+/// increasingly tolerant strategies before giving up.
+pub fn extract_frame_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let path_str = path.to_str().ok_or("Invalid path")?;
+
+    // Flags that make ffmpeg more forgiving of damaged containers/streams.
+    let tolerant: &[&str] = &[
+        "-err_detect",
+        "ignore_err",
+        "-fflags",
+        "+genpts+discardcorrupt+igndts",
+        "-analyzeduration",
+        "100M",
+        "-probesize",
+        "100M",
+    ];
+
+    // (flags before -i, flags after -i)
+    let attempts: [(Vec<&str>, Vec<&str>); 4] = [
+        // 1. Fast seek (original behaviour).
+        (vec!["-ss", "00:00:01"], vec![]),
+        // 2. Tolerant, fast seek.
+        ([&["-ss", "00:00:01"][..], tolerant].concat(), vec![]),
+        // 3. Tolerant, decode-and-skip to 1s (works without a seek index).
+        (tolerant.to_vec(), vec!["-ss", "00:00:01"]),
+        // 4. Tolerant, first decodable frame (very short/broken files).
+        (tolerant.to_vec(), vec![]),
+    ];
+
+    let mut last_err = String::new();
+    for (pre, post) in &attempts {
+        match run_ffmpeg_frame(path_str, pre, post) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => last_err = e,
+        }
     }
-    cmd.arg("-i").arg(path).args([
-        "-vframes",
+    Err(last_err)
+}
+
+fn run_ffmpeg_frame(path: &str, pre: &[&str], post: &[&str]) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    cmd.args(pre);
+    cmd.args(["-i", path]);
+    cmd.args(post);
+    cmd.args([
+        "-an",
+        "-sn",
+        "-frames:v",
         "1",
+        "-vf",
+        "format=yuvj420p",
         "-f",
         "image2",
         "-c:v",
@@ -76,10 +133,13 @@ fn extract_frame_at(path: &Path, seek: Option<&str>) -> Result<Vec<u8>, String> 
     let output = cmd
         .output()
         .map_err(|e| format!("ffmpeg execution failed: {e}"))?;
-    if output.status.success() && !output.stdout.is_empty() {
+    if !output.stdout.is_empty() {
+        // Even with a non-zero exit (e.g. trailing corruption), a produced
+        // frame is good enough for a thumbnail.
         Ok(output.stdout)
     } else {
-        Err("ffmpeg returned non-zero or empty output".to_string())
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("ffmpeg produced no frame: {}", stderr.trim()))
     }
 }
 

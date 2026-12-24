@@ -113,17 +113,25 @@ impl ArchiveWorkspace {
         result
     }
 
-    /// Flat list of every image/video in the archive, up to `max_depth` directory
-    /// levels deep (一覧モード). Trashed entries excluded.
-    pub fn list_flat(&self, max_depth: usize) -> Vec<MediaEntry> {
+    /// Flat list of every image/video under `sub_path` inside the archive, up to
+    /// `max_depth` directory levels deep (一覧モード). Trashed entries excluded.
+    pub fn list_flat(&self, sub_path: &str, max_depth: usize) -> Vec<MediaEntry> {
+        let prefix = if sub_path.is_empty() {
+            String::new()
+        } else {
+            format!("{sub_path}/")
+        };
         self.entries
             .iter()
             .filter(|entry| !self.trashed.contains(*entry))
-            .filter(|entry| entry.matches('/').count() < max_depth)
             .filter_map(|entry| {
-                classify(Path::new(entry)).map(|kind| MediaEntry {
+                let remainder = entry.strip_prefix(prefix.as_str())?;
+                if remainder.is_empty() || remainder.matches('/').count() >= max_depth {
+                    return None;
+                }
+                classify(Path::new(remainder)).map(|kind| MediaEntry {
                     path: entry.clone(),
-                    name: entry.rsplit('/').next().unwrap_or(entry).to_string(),
+                    name: remainder.rsplit('/').next().unwrap_or(remainder).to_string(),
                     kind,
                 })
             })
@@ -221,5 +229,38 @@ pub fn thumbnail_for_path(archive_path: &Path, sub_path: &str) -> Result<Vec<u8>
             read_zip_entry(archive_path, sub_path).map_err(|e| e.to_string())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_flat_respects_sub_path_and_depth() {
+        let ws = ArchiveWorkspace {
+            archive_path: PathBuf::from("dummy.zip"),
+            entries: vec![
+                "root.jpg".to_string(),
+                "a/a1.jpg".to_string(),
+                "a/b/b1.jpg".to_string(),
+                "a/b/c/c1.jpg".to_string(),
+                "a/trashed.jpg".to_string(),
+                "a2/x.jpg".to_string(),
+            ],
+            trashed: HashSet::from(["a/trashed.jpg".to_string()]),
+        };
+
+        let paths = |sub: &str, depth: usize| -> Vec<String> {
+            ws.list_flat(sub, depth).into_iter().map(|e| e.path).collect()
+        };
+
+        assert_eq!(paths("", 1), vec!["root.jpg"]);
+        assert_eq!(paths("a", 1), vec!["a/a1.jpg"]);
+        assert_eq!(paths("a", 2), vec!["a/a1.jpg", "a/b/b1.jpg"]);
+        assert_eq!(
+            paths("a", 3),
+            vec!["a/a1.jpg", "a/b/b1.jpg", "a/b/c/c1.jpg"]
+        );
+    }
 }
 

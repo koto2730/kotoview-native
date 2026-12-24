@@ -30,7 +30,7 @@ section = "editors"
 priority = "optional"
 assets = [
     # aarch64 向けクロスコンパイルバイナリのパス
-    ["target/aarch64-unknown-linux-gnu/release/kotoview", "usr/bin/", "755"],
+    ["target/release/kotoview", "usr/bin/", "755"],
     ["assets/kotoview.desktop", "usr/share/applications/", "644"],
     ["icon.png", "kotoview.png", "644"],
 ]
@@ -44,7 +44,7 @@ section = "editors"
 priority = "optional"
 assets = [
     # aarch64 向けクロスコンパイルバイナリのパス
-    ["target/aarch64-unknown-linux-gnu/release/kotoview", "usr/bin/", "755"],
+    ["target/release/kotoview", "usr/bin/", "755"],
     ["assets/kotoview.desktop", "usr/share/applications/", "644"],
     ["icon.png", "kotoview.png", "644"],
 ]

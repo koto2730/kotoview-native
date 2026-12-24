@@ -55,13 +55,18 @@ impl LocalWorkspace {
         Ok(entries)
     }
 
-    /// Flat list of every image/video under the root, up to `max_depth` levels deep
-    /// (一覧モード). `.trash` is never descended into.
-    pub fn list_flat(&self, max_depth: usize) -> Vec<MediaEntry> {
-        WalkDir::new(&self.root)
+    /// Flat list of every image/video under `sub_path` (relative to root), up to
+    /// `max_depth` levels deep (一覧モード). `.trash` is never descended into.
+    pub fn list_flat(&self, sub_path: &str, max_depth: usize) -> Vec<MediaEntry> {
+        let base = if sub_path.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(sub_path)
+        };
+        WalkDir::new(&base)
             .max_depth(max_depth)
             .into_iter()
-            .filter_entry(|e| e.file_name() != ".trash")
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".trash")
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .filter_map(|e| {
@@ -129,5 +134,53 @@ pub fn thumbnail_for_root(root: &Path, sub_path: &str) -> Result<Vec<u8>, String
             std::fs::read(&path).map_err(|e| e.to_string())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"dummy").unwrap();
+    }
+
+    #[test]
+    fn list_flat_respects_sub_path_and_depth() {
+        let base = std::env::temp_dir().join(format!(
+            "kotoview_test_ws_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        create_file(&base.join("root.jpg"));
+        create_file(&base.join("a/a1.jpg"));
+        create_file(&base.join("a/b/b1.jpg"));
+        create_file(&base.join("a/b/c/c1.jpg"));
+        create_file(&base.join("a/.trash/deleted.jpg"));
+        create_file(&base.join("other/o1.jpg"));
+
+        let ws = LocalWorkspace::new(base.clone());
+
+        let paths = |sub: &str, depth: usize| -> Vec<String> {
+            let mut v: Vec<String> = ws.list_flat(sub, depth).into_iter().map(|e| e.path).collect();
+            v.sort();
+            v
+        };
+
+        assert_eq!(paths("", 1), vec!["root.jpg"]);
+        assert_eq!(paths("a", 1), vec!["a/a1.jpg"]);
+        assert_eq!(paths("a", 2), vec!["a/a1.jpg", "a/b/b1.jpg"]);
+        assert_eq!(
+            paths("a", 3),
+            vec!["a/a1.jpg", "a/b/b1.jpg", "a/b/c/c1.jpg"]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 

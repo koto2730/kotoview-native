@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 const ITEM_WIDTH: f32 = 160.0;
 const THUMB_HEIGHT: f32 = 120.0;
-const LABEL_HEIGHT: f32 = 22.0;
+const LABEL_HEIGHT: f32 = 26.0;
+const CELL_HEIGHT: f32 = THUMB_HEIGHT + LABEL_HEIGHT;
 const GRID_GAP: f32 = 12.0;
 
 /// Temp files extracted from an archive purely so an external player/browser
@@ -64,10 +65,10 @@ impl Workspace {
         }
     }
 
-    fn list_flat(&self, max_depth: usize) -> Vec<MediaEntry> {
+    fn list_flat(&self, sub_path: &str, max_depth: usize) -> Vec<MediaEntry> {
         match self {
-            Workspace::Local(w) => w.list_flat(max_depth),
-            Workspace::Archive(w) => w.list_flat(max_depth),
+            Workspace::Local(w) => w.list_flat(sub_path, max_depth),
+            Workspace::Archive(w) => w.list_flat(sub_path, max_depth),
         }
     }
 
@@ -122,7 +123,7 @@ impl Workspace {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 enum ViewMode {
     Browse,
     Flat,
@@ -139,6 +140,7 @@ enum GridAction {
     OpenViewerFor(String),
     OpenVideoDefault(String),
     OpenVideoBrowser(String),
+    OpenVideoVlc(String),
 }
 
 /// Loads a single full-resolution image for the viewer overlay in the
@@ -229,6 +231,7 @@ pub struct KotoViewApp {
     error: Option<String>,
     gen_disabled: bool,
     thumbnails: ThumbnailLoader,
+    visible_pending_thumbs: usize,
     viewer: Option<ViewerData>,
     viewer_loader: ViewerImageLoader,
     video_player: Option<InlineVideoPlayer>,
@@ -249,6 +252,7 @@ impl KotoViewApp {
             error: None,
             gen_disabled: false,
             thumbnails: ThumbnailLoader::new(),
+            visible_pending_thumbs: 0,
             viewer: None,
             viewer_loader: ViewerImageLoader::default(),
             video_player: None,
@@ -289,6 +293,7 @@ impl KotoViewApp {
                 self.viewer = None;
                 self.gen_disabled = false;
                 self.thumbnails.set_paused(false);
+                self.visible_pending_thumbs = 0;
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -315,6 +320,7 @@ impl KotoViewApp {
                 let off = !has_cache;
                 self.gen_disabled = off;
                 self.thumbnails.set_paused(off);
+                self.visible_pending_thumbs = 0;
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -327,6 +333,7 @@ impl KotoViewApp {
             Ok(list) => {
                 self.sub_path = sub_path;
                 self.entries = list;
+                self.visible_pending_thumbs = 0;
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
@@ -346,7 +353,7 @@ impl KotoViewApp {
 
     fn refresh_flat(&mut self) {
         if let Some(ws) = &self.workspace {
-            self.flat_entries = ws.list_flat(self.depth as usize);
+            self.flat_entries = ws.list_flat(&self.sub_path, self.depth as usize);
         }
     }
 
@@ -354,6 +361,7 @@ impl KotoViewApp {
         if self.workspace.is_none() {
             return;
         }
+        self.visible_pending_thumbs = 0;
         match self.view_mode {
             ViewMode::Browse => {
                 self.view_mode = ViewMode::Flat;
@@ -399,6 +407,12 @@ impl KotoViewApp {
             }
             GridAction::OpenVideoDefault(sub_path) => self.open_video(&sub_path, false),
             GridAction::OpenVideoBrowser(sub_path) => self.open_video(&sub_path, true),
+            GridAction::OpenVideoVlc(sub_path) => {
+                let Some(ws) = &self.workspace else { return };
+                if let Err(e) = ws.video_open_path(&sub_path).and_then(|p| video::open_in_vlc(&p)) {
+                    self.error = Some(e);
+                }
+            }
         }
     }
 
@@ -477,31 +491,43 @@ impl KotoViewApp {
 
         if let Some(ws) = &self.workspace {
             let mut path = ws.display_path();
-            if self.view_mode == ViewMode::Browse && !self.sub_path.is_empty() {
+            if !self.sub_path.is_empty() {
                 path.push_str(" / ");
                 path.push_str(&self.sub_path);
-            } else if self.view_mode == ViewMode::Flat {
+            }
+            if self.view_mode == ViewMode::Flat {
                 path.push_str(" (一覧モード)");
             }
             ui.label(path);
-        }
 
-        if self.workspace.is_some() && !self.gen_disabled {
-            let pending = self.thumbnails.pending();
-            let paused = self.thumbnails.is_paused();
-            if pending > 0 || paused {
-                ui.horizontal(|ui| {
-                    if paused {
-                        ui.label("サムネイル生成を停止中(アイコン表示のまま使えます)");
-                    } else {
-                        ui.label(format!("サムネイル生成中… 残り{pending}件"));
+            // Always reserve a fixed single-row height for the thumbnail status
+            // bar so toggling between idle and generating never shifts the grid
+            // vertically (which otherwise causes rapid up/down jitter).
+            let status_height = (ui.text_style_height(&egui::TextStyle::Button)
+                + ui.spacing().button_padding.y * 2.0)
+                .max(ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), status_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(status_height);
+                    if !self.gen_disabled {
+                        let pending = self.thumbnails.pending().max(self.visible_pending_thumbs);
+                        let paused = self.thumbnails.is_paused();
+                        if paused {
+                            ui.label("サムネイル生成を停止中(アイコン表示のまま使えます)");
+                            if ui.button("再開").clicked() {
+                                self.thumbnails.set_paused(false);
+                            }
+                        } else if pending > 0 {
+                            ui.label(format!("サムネイル生成中… 残り{pending}件"));
+                            if ui.button("止める").clicked() {
+                                self.thumbnails.set_paused(true);
+                            }
+                        }
                     }
-                    let button_label = if paused { "再開" } else { "止める" };
-                    if ui.button(button_label).clicked() {
-                        self.thumbnails.set_paused(!paused);
-                    }
-                });
-            }
+                },
+            );
         }
 
         if let Some(err) = &self.error {
@@ -519,35 +545,56 @@ impl KotoViewApp {
         let thumb_source = workspace.thumb_source();
         let thumbnails = self.thumbnails.clone();
 
-        let available_width = ui.available_width();
-        let cell_width = ITEM_WIDTH + GRID_GAP;
-        let columns = ((available_width / cell_width).floor() as usize).max(1);
-        let row_height = THUMB_HEIGHT + LABEL_HEIGHT + GRID_GAP;
+        let scroll_bar_reserve = if ui.spacing().scroll.floating {
+            0.0
+        } else {
+            ui.spacing().scroll.allocated_width()
+        };
+        let content_width = (ui.available_width() - scroll_bar_reserve).max(ITEM_WIDTH);
+        let columns =
+            (((content_width + GRID_GAP) / (ITEM_WIDTH + GRID_GAP)).floor() as usize).max(1);
         let total_rows = displayed.len().div_ceil(columns);
 
         let mut action: Option<GridAction> = None;
+        let mut visible_pending = 0usize;
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                for row in row_range {
-                    ui.horizontal(|ui| {
-                        for col in 0..columns {
-                            let idx = row * columns + col;
-                            let Some(entry) = displayed.get(idx) else {
-                                break;
-                            };
-                            if let Some(a) =
-                                show_cell(ui, ctx, entry, &mode_key, &thumb_source, &thumbnails)
-                            {
-                                action = Some(a);
+        ui.scope(|ui| {
+            // Set item_spacing to GRID_GAP so ScrollArea::show_rows's internal
+            // row pitch (CELL_HEIGHT + item_spacing.y) matches the rendered rows
+            // with zero drift.
+            ui.spacing_mut().item_spacing = egui::vec2(GRID_GAP, GRID_GAP);
+            egui::ScrollArea::vertical()
+                .id_salt((&mode_key, self.view_mode, &self.sub_path))
+                .auto_shrink([false, false])
+                .show_rows(ui, CELL_HEIGHT, total_rows, |ui, row_range| {
+                    for row in row_range {
+                        ui.horizontal(|ui| {
+                            for col in 0..columns {
+                                let idx = row * columns + col;
+                                let Some(entry) = displayed.get(idx) else {
+                                    break;
+                                };
+                                let (cell_action, waiting) = show_cell(
+                                    ui,
+                                    ctx,
+                                    entry,
+                                    &mode_key,
+                                    &thumb_source,
+                                    &thumbnails,
+                                );
+                                if waiting {
+                                    visible_pending += 1;
+                                }
+                                if let Some(a) = cell_action {
+                                    action = Some(a);
+                                }
                             }
-                            ui.add_space(GRID_GAP);
-                        }
-                    });
-                    ui.add_space(GRID_GAP);
-                }
-            });
+                        });
+                    }
+                });
+        });
+
+        self.visible_pending_thumbs = visible_pending;
 
         if let Some(action) = action {
             self.apply_grid_action(action);
@@ -611,6 +658,7 @@ impl KotoViewApp {
         let mut delete_requested = false;
         let mut open_external_requested = false;
         let mut open_browser_requested = false;
+        let mut open_vlc_requested = false;
         let mut retry_inline_requested = false;
         let mut toggle_play_pause = false;
         let mut toggle_mute = false;
@@ -699,6 +747,9 @@ impl KotoViewApp {
                         if ui.button("外部アプリで開く").clicked() {
                             open_external_requested = true;
                         }
+                        if ui.button("VLCで開く").clicked() {
+                            open_vlc_requested = true;
+                        }
                         let browser_btn =
                             ui.add_enabled(browser_supported, egui::Button::new("ブラウザで開く"));
                         if browser_btn.clicked() {
@@ -755,6 +806,9 @@ impl KotoViewApp {
                                         }
                                         if browser_supported && ui.button("ブラウザで開く").clicked() {
                                             open_browser_requested = true;
+                                        }
+                                        if ui.button("VLCで開く").clicked() {
+                                            open_vlc_requested = true;
                                         }
                                     });
                                 });
@@ -966,6 +1020,18 @@ impl KotoViewApp {
                 self.error = Some(e);
             }
         }
+        if open_vlc_requested {
+            if let Some(player) = self.video_player.as_mut() {
+                player.set_playing(false);
+            }
+            if let Some(ws) = &self.workspace
+                && let Err(e) = ws
+                    .video_open_path(&entry.path)
+                    .and_then(|p| video::open_in_vlc(&p))
+            {
+                self.error = Some(e);
+            }
+        }
 
         if export_requested {
             if let Some(player) = self.video_player.as_mut() {
@@ -1038,67 +1104,96 @@ fn show_cell(
     mode_key: &str,
     thumb_source: &ThumbSource,
     thumbnails: &ThumbnailLoader,
-) -> Option<GridAction> {
+) -> (Option<GridAction>, bool) {
     let mut action = None;
-    ui.allocate_ui(egui::vec2(ITEM_WIDTH, THUMB_HEIGHT + LABEL_HEIGHT), |ui| {
-        ui.vertical(|ui| {
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ITEM_WIDTH, THUMB_HEIGHT), egui::Sense::click());
-            ui.painter().rect_filled(rect, 4.0, egui::Color32::BLACK);
-            match entry.kind {
+    let mut waiting = false;
+    let (cell_rect, _) =
+        ui.allocate_exact_size(egui::vec2(ITEM_WIDTH, CELL_HEIGHT), egui::Sense::hover());
+    let thumb_rect = egui::Rect::from_min_size(cell_rect.min, egui::vec2(ITEM_WIDTH, THUMB_HEIGHT));
+    let label_rect = egui::Rect::from_min_max(
+        egui::pos2(cell_rect.min.x, thumb_rect.max.y + 4.0),
+        cell_rect.max,
+    );
 
-                MediaKind::Directory => paint_icon(ui, rect, "📁"),
-                MediaKind::Video | MediaKind::Image => {
-                    let key = format!("{mode_key}::{}", entry.path);
-                    thumbnails.request(ctx, key.clone(), thumb_source.clone(), entry.path.clone());
-                    if let Some(tex) = thumbnails.get(&key) {
-                        let image = egui::Image::from_texture(&tex)
-                            .fit_to_exact_size(egui::vec2(ITEM_WIDTH, THUMB_HEIGHT));
-                        ui.put(rect, image);
+    let response = ui.interact(
+        thumb_rect,
+        ui.make_persistent_id(("cell", mode_key, &entry.path)),
+        egui::Sense::click(),
+    );
+    ui.painter().rect_filled(thumb_rect, 4.0, egui::Color32::BLACK);
+    match entry.kind {
+        MediaKind::Directory => paint_icon(ui, thumb_rect, "📁"),
+        MediaKind::Video | MediaKind::Image => {
+            let key = format!("{mode_key}::{}", entry.path);
+            waiting = thumbnails.request(ctx, key.clone(), thumb_source.clone(), entry.path.clone());
+            if let Some(tex) = thumbnails.get(&key) {
+                let image = egui::Image::from_texture(&tex)
+                    .fit_to_exact_size(egui::vec2(ITEM_WIDTH, THUMB_HEIGHT));
+                // Use `place` (not `put`) so the parent `ui.horizontal` cursor is
+                // not overwritten after `allocate_exact_size`.
+                ui.place(thumb_rect, image);
+            } else {
+                paint_icon(
+                    ui,
+                    thumb_rect,
+                    if entry.kind == MediaKind::Video {
+                        "🎬"
                     } else {
-                        paint_icon(ui, rect, if entry.kind == MediaKind::Video { "🎬" } else { "🖼" });
-                    }
-                }
+                        "🖼"
+                    },
+                );
             }
-            ui.add(
-                egui::Label::new(egui::RichText::new(&entry.name).size(13.0))
-                    .truncate(),
-            );
+        }
+    }
 
-            if response.clicked() {
-                action = Some(match entry.kind {
-                    MediaKind::Directory => GridAction::OpenDir(entry.path.clone()),
-                    _ => GridAction::OpenViewerFor(entry.path.clone()),
-                });
+    // Use `new_child` (not `scope_builder`) so drawing the label inside
+    // `label_rect` never rewinds the parent `ui.horizontal` cursor back to the
+    // label's text width.
+    let mut label_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    label_ui.set_clip_rect(label_ui.clip_rect().intersect(label_rect));
+    label_ui.add(egui::Label::new(egui::RichText::new(&entry.name).size(13.0)).truncate());
+
+    if response.clicked() {
+        action = Some(match entry.kind {
+            MediaKind::Directory => GridAction::OpenDir(entry.path.clone()),
+            _ => GridAction::OpenViewerFor(entry.path.clone()),
+        });
+    }
+
+    if entry.kind == MediaKind::Video {
+        let browser_supported = video::is_browser_supported(Path::new(&entry.name));
+        response.context_menu(|ui| {
+            if ui.button("インラインで再生").clicked() {
+                action = Some(GridAction::OpenViewerFor(entry.path.clone()));
+                ui.close();
             }
-
-            if entry.kind == MediaKind::Video {
-                let browser_supported = video::is_browser_supported(Path::new(&entry.name));
-                response.context_menu(|ui| {
-                    if ui.button("インラインで再生").clicked() {
-                        action = Some(GridAction::OpenViewerFor(entry.path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("OS既定のアプリで開く").clicked() {
-                        action = Some(GridAction::OpenVideoDefault(entry.path.clone()));
-                        ui.close();
-                    }
-                    let browser_btn =
-                        ui.add_enabled(browser_supported, egui::Button::new("ブラウザで開く"));
-                    if browser_btn.clicked() {
-                        action = Some(GridAction::OpenVideoBrowser(entry.path.clone()));
-                        ui.close();
-                    }
-                    if !browser_supported {
-                        browser_btn.on_disabled_hover_text(
-                            "AVI/MKV等の形式はブラウザ未対応のため、インライン再生またはOS既定アプリをご利用ください",
-                        );
-                    }
-                });
+            if ui.button("OS既定のアプリで開く").clicked() {
+                action = Some(GridAction::OpenVideoDefault(entry.path.clone()));
+                ui.close();
+            }
+            let browser_btn =
+                ui.add_enabled(browser_supported, egui::Button::new("ブラウザで開く"));
+            if browser_btn.clicked() {
+                action = Some(GridAction::OpenVideoBrowser(entry.path.clone()));
+                ui.close();
+            }
+            if !browser_supported {
+                browser_btn.on_disabled_hover_text(
+                    "AVI/MKV等の形式はブラウザ未対応のため、インライン再生またはOS既定アプリをご利用ください",
+                );
+            }
+            if ui.button("VLCで開く").clicked() {
+                action = Some(GridAction::OpenVideoVlc(entry.path.clone()));
+                ui.close();
             }
         });
-    });
-    action
+    }
+
+    (action, waiting)
 }
 
 fn paint_icon(ui: &egui::Ui, rect: egui::Rect, icon: &str) {
@@ -1154,5 +1249,277 @@ impl eframe::App for KotoViewApp {
     fn on_exit(&mut self) {
         self.stop_video_player();
         let _ = std::fs::remove_dir_all(video_temp_dir());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_layout_height_is_stable_across_scroll_and_status_changes() {
+        let ctx = egui::Context::default();
+        crate::fonts::setup(&ctx);
+        let entries: Vec<MediaEntry> = (0..100)
+            .map(|i| MediaEntry {
+                path: format!("sub/file_{i:03}_日本語テスト.jpg"),
+                name: format!("file_{i:03}_日本語テスト.jpg"),
+                kind: MediaKind::Image,
+            })
+            .collect();
+
+        let make_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut app = KotoViewApp::new(None);
+        app.workspace = Some(Workspace::Local(LocalWorkspace::new(PathBuf::from(
+            "nonexistent_layout_test_dir",
+        ))));
+        app.view_mode = ViewMode::Flat;
+        app.flat_entries = entries;
+
+        let run_frame = |app: &mut KotoViewApp, scroll_y: f32| -> (f32, f32) {
+            let mut grid_top = 0.0;
+            let mut content_height = 0.0;
+            let mut out = ctx.run_ui(make_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.show_top_bar(ui);
+                    ui.separator();
+                    grid_top = ui.cursor().top();
+                    let displayed = app.flat_entries.clone();
+                    let scroll_bar_reserve = if ui.spacing().scroll.floating {
+                        0.0
+                    } else {
+                        ui.spacing().scroll.allocated_width()
+                    };
+                    let content_width = (ui.available_width() - scroll_bar_reserve).max(ITEM_WIDTH);
+                    let columns = (((content_width + GRID_GAP) / (ITEM_WIDTH + GRID_GAP)).floor()
+                        as usize)
+                        .max(1);
+                    let total_rows = displayed.len().div_ceil(columns);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(GRID_GAP, GRID_GAP);
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt("layout_test")
+                            .vertical_scroll_offset(scroll_y)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, CELL_HEIGHT, total_rows, |ui, row_range| {
+                                for row in row_range {
+                                    ui.horizontal(|ui| {
+                                        for col in 0..columns {
+                                            let idx = row * columns + col;
+                                            let Some(entry) = displayed.get(idx) else {
+                                                break;
+                                            };
+                                            let _ = show_cell(
+                                                ui,
+                                                &ctx,
+                                                entry,
+                                                "test",
+                                                &ThumbSource::Local {
+                                                    root: PathBuf::from("nonexistent"),
+                                                },
+                                                &app.thumbnails,
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        content_height = scroll_out.content_size.y;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (grid_top, content_height)
+        };
+
+        // 1. Top bar idle vs generating vs paused must not move grid_top by even 0.01px.
+        app.gen_disabled = false;
+        app.thumbnails.set_paused(false);
+        app.visible_pending_thumbs = 0;
+        let (top_idle, h0) = run_frame(&mut app, 0.0);
+
+        app.visible_pending_thumbs = 12;
+        let (top_loading, h1) = run_frame(&mut app, 0.0);
+
+        app.thumbnails.set_paused(true);
+        let (top_paused, h2) = run_frame(&mut app, 0.0);
+
+        assert!(
+            (top_idle - top_loading).abs() < 0.01,
+            "grid_top shifted between idle ({top_idle}) and loading ({top_loading})"
+        );
+        assert!(
+            (top_idle - top_paused).abs() < 0.01,
+            "grid_top shifted between idle ({top_idle}) and paused ({top_paused})"
+        );
+
+        // 2. Content height must stay identical at different scroll offsets (zero drift).
+        app.gen_disabled = true;
+        let (_, h_mid) = run_frame(&mut app, 500.0);
+        let (_, h_end) = run_frame(&mut app, 2000.0);
+        assert!(
+            (h0 - h1).abs() < 0.01 && (h0 - h2).abs() < 0.01,
+            "content_height drifted across status changes: {h0}, {h1}, {h2}"
+        );
+        assert!(
+            (h0 - h_mid).abs() < 0.01 && (h0 - h_end).abs() < 0.01,
+            "content_height drifted across scroll positions: top={h0}, mid={h_mid}, end={h_end}"
+        );
+    }
+
+    #[test]
+    fn grid_cells_preserve_margins_and_paint_thumbnails() {
+        let ctx = egui::Context::default();
+        crate::fonts::setup(&ctx);
+
+        // Create a real temporary workspace with two real PNG images inside a subfolder.
+        let base = std::env::temp_dir().join(format!(
+            "kotoview_render_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let img_wide = image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 0, 0, 255]));
+        let img_tall = image::RgbaImage::from_pixel(32, 64, image::Rgba([0, 255, 0, 255]));
+        img_wide.save(sub.join("a.png")).unwrap();
+        img_tall.save(sub.join("b.png")).unwrap();
+        img_wide.save(sub.join("c.png")).unwrap();
+
+        let mut app = KotoViewApp::new(None);
+        app.open_root(base.clone());
+        app.open_dir("sub".to_string());
+        app.toggle_view_mode();
+        app.flat_entries.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(app.flat_entries.len(), 3);
+
+        // Width ~400px fits 2 columns (160 + 12 + 160 = 332), putting "c.png" on row 2.
+        let make_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 600.0),
+            )),
+            ..Default::default()
+        };
+
+        // Frame 1: dispatches thumbnail requests.
+        let mut out = ctx.run_ui(make_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.show_top_bar(ui);
+                ui.separator();
+                app.show_grid(ui, &ctx);
+            });
+        });
+        out.textures_delta.clear();
+
+        // Wait for all thumbnails to load into cache.
+        let mode_key = app.workspace.as_ref().unwrap().mode_key();
+        let keys: Vec<String> = app
+            .flat_entries
+            .iter()
+            .map(|e| format!("{mode_key}::{}", e.path))
+            .collect();
+        for _ in 0..200 {
+            if keys.iter().all(|k| app.thumbnails.get(k).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for k in &keys {
+            assert!(app.thumbnails.get(k).is_some(), "thumb {k} failed to load");
+        }
+
+        // Frame 2: verify cell bounds, margins, and draw order (image after black bg).
+        let mut out = ctx.run_ui(make_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.show_top_bar(ui);
+                ui.separator();
+                app.show_grid(ui, &ctx);
+            });
+        });
+        out.textures_delta.clear();
+
+        let tex_ids: Vec<egui::TextureId> = keys
+            .iter()
+            .map(|k| app.thumbnails.get(k).unwrap().id())
+            .collect();
+
+        let mut flat_shapes = Vec::new();
+        fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        flatten(s, out);
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        for cs in &out.shapes {
+            flatten(&cs.shape, &mut flat_shapes);
+        }
+
+        let find_tex = |target: egui::TextureId| -> (usize, egui::Rect) {
+            let matches: Vec<(usize, egui::Rect)> = flat_shapes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s {
+                    egui::Shape::Rect(r) if r.fill_texture_id() == target => Some((i, r.rect)),
+                    egui::Shape::Mesh(m) if m.texture_id == target => Some((i, m.calc_bounds())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "expected texture {target:?} painted once");
+            matches[0]
+        };
+
+        let (ia, ra) = find_tex(tex_ids[0]); // row 0, col 0 (64x32 -> 160x80 centered in 160x120)
+        let (ib, rb) = find_tex(tex_ids[1]); // row 0, col 1 (32x64 -> 60x120 centered in 160x120)
+        let (ic, rc) = find_tex(tex_ids[2]); // row 1, col 0 (64x32 -> 160x80 centered in 160x120)
+
+        // Cell centers should be separated by ITEM_WIDTH + GRID_GAP horizontally
+        // and CELL_HEIGHT + GRID_GAP vertically, with no overlap.
+        assert!(
+            ((rb.center().x - ra.center().x) - (ITEM_WIDTH + GRID_GAP)).abs() < 0.5,
+            "horizontal center pitch mismatch: ra={ra:?}, rb={rb:?}"
+        );
+        assert!(
+            (rb.center().y - ra.center().y).abs() < 0.5,
+            "same-row vertical centers mismatch: ra={ra:?}, rb={rb:?}"
+        );
+        assert!(
+            ((rc.center().y - ra.center().y) - (CELL_HEIGHT + GRID_GAP)).abs() < 0.5,
+            "vertical center pitch mismatch: ra={ra:?}, rc={rc:?}"
+        );
+        assert!(
+            (rc.center().x - ra.center().x).abs() < 0.5,
+            "same-column horizontal centers mismatch: ra={ra:?}, rc={rc:?}"
+        );
+
+        // No black background rectangle drawn after any thumbnail image should overlap it.
+        for (idx, img_rect) in [(ia, ra), (ib, rb), (ic, rc)] {
+            for (j, s) in flat_shapes.iter().enumerate().skip(idx + 1) {
+                if let egui::Shape::Rect(r) = s {
+                    if r.fill == egui::Color32::BLACK {
+                        assert!(
+                            !r.rect.intersects(img_rect),
+                            "black rect at {j} ({:?}) overlapped image at {idx} ({img_rect:?})",
+                            r.rect
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
