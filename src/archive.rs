@@ -161,6 +161,25 @@ fn read_zip_entry(archive_path: &Path, sub_path: &str) -> zip::result::ZipResult
     Ok(buf)
 }
 
+/// Extracts a video entry from a ZIP archive into `temp_dir` using a unique
+/// hashed filename so sibling folders with the same basename never collide,
+/// and skips re-extracting if the temp file already exists for this run.
+pub fn extract_video_temp(
+    archive_path: &Path,
+    sub_path: &str,
+    temp_dir: &Path,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(temp_dir).map_err(|e| e.to_string())?;
+    let file_name = sub_path.rsplit('/').next().unwrap_or(sub_path);
+    let prefix = cache_key(&[&archive_path.to_string_lossy(), sub_path]);
+    let dest = temp_dir.join(format!("{prefix}_{file_name}"));
+    if !dest.exists() {
+        let bytes = read_zip_entry(archive_path, sub_path).map_err(|e| e.to_string())?;
+        std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(dest)
+}
+
 /// Identifies this archive's own subdirectory in the disk thumbnail cache -
 /// stable across the archive being replaced/updated (unlike the per-entry
 /// key below, which does fold in mtime) so "delete this workspace's cache"

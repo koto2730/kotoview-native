@@ -1907,6 +1907,7 @@ dependencies = [
  "egui",
  "image",
  "jpeg-decoder",
+ "libloading",
  "open",
  "rfd",
  "serde",
